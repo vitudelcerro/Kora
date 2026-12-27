@@ -1,2 +1,2 @@
-# Kora
+#Kora
 App de canto
