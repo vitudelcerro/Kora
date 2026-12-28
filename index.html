@@ -3,25 +3,212 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kora — App de canto</title>
+  <title>Kora — Estudio de canto</title>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 680px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background: #0f1115;
+      color: #f4f6f8;
+    }
+    h1 { margin: 0 0 0.25rem; font-size: 1.8rem; }
+    .sub { color: #9aa4b2; margin: 0 0 1.25rem; font-size: 0.95rem; }
+    .card {
+      background: #171a21;
+      border: 1px solid #262b36;
+      border-radius: 12px;
+      padding: 1rem;
+      margin-bottom: 1rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.75rem 0; }
+    button {
+      padding: 0.8rem 1.2rem;
+      border: 0;
+      border-radius: 10px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+    #btnStart { background: #22c55e; color: #07130b; }
+    #btnStop { background: #ef4444; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    label { display: block; margin-top: 0.85rem; font-size: 0.92rem; color: #d6dce5; }
+    input[type="range"] { width: 100%; margin-top: 0.35rem; }
+    audio { width: 100%; margin-top: 0.75rem; }
+    .status { font-size: 0.92rem; color: #cbd5e1; }
+    .hint { font-size: 0.82rem; color: #8b95a5; margin-top: 0.5rem; }
+  </style>
 </head>
 <body>
-  <main id="app">
-    <h1>Kora</h1>
-    <p id="status">Conectando con Supabase...</p>
-  </main>
+  <h1>Kora</h1>
+  <p class="sub">Estudio de canto en navegador — Web Audio HQ + Supabase</p>
+
+  <div class="card">
+    <p class="status" id="status">Listo para conectar con Kora.</p>
+    <div class="row">
+      <button id="btnStart">Grabar voz (HQ)</button>
+      <button id="btnStop" disabled>Detener y guardar</button>
+    </div>
+
+    <label>Ganancia / Volumen: <span id="gainVal">1.2</span>
+      <input id="gain" type="range" min="0.5" max="2.5" step="0.1" value="1.2" />
+    </label>
+
+    <label>Mezcla Reverb (eco de sala): <span id="revVal">0.25</span>
+      <input id="reverb" type="range" min="0" max="0.8" step="0.05" value="0.25" />
+    </label>
+
+    <label>Pista instrumental (opcional)
+      <input id="backingFile" type="file" accept="audio/*" />
+    </label>
+    <audio id="backingPlayer" controls></audio>
+
+    <audio id="player" controls></audio>
+    <p class="hint">Usá auriculares para evitar acople. Si subís a Supabase, creá el bucket <strong>vocals</strong> en Storage.</p>
+  </div>
 
   <script>
-    const SUPABASE_URL = "https://bidkyzcakntrdobyyozd.supabase.co";
-    const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_5DhVMN7D14musAmyWbFOYQ_yg6k5Nc4";
+    const SUPABASE_URL = "TU_SUPABASE_URL";
+    const SUPABASE_ANON_KEY = "TU_SUPABASE_ANON_KEY";
+    const sb = (SUPABASE_URL.startsWith("http") && SUPABASE_ANON_KEY.length > 10)
+      ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+      : null;
 
-    const supabaseClient = window.supabase.createClient(
-      SUPABASE_URL,
-      SUPABASE_PUBLISHABLE_KEY
-    );
+    let ctx, mediaRecorder, chunks = [], gainNode, wetGain, dryGain, micStream;
 
-    document.getElementById("status").textContent = "Listo para conectar con Kora.";
+    const statusEl = document.getElementById("status");
+    const gainEl = document.getElementById("gain");
+    const revEl = document.getElementById("reverb");
+    const player = document.getElementById("player");
+    const backingFile = document.getElementById("backingFile");
+    const backingPlayer = document.getElementById("backingPlayer");
+
+    backingFile.onchange = () => {
+      const file = backingFile.files?.[0];
+      if (file) backingPlayer.src = URL.createObjectURL(file);
+    };
+
+    function makeImpulse(context, seconds = 1.6, decay = 2.5) {
+      const rate = context.sampleRate;
+      const length = Math.floor(rate * seconds);
+      const impulse = context.createBuffer(2, length, rate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < length; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, decay);
+        }
+      }
+      return impulse;
+    }
+
+    document.getElementById("btnStart").onclick = async () => {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 48000,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        ctx = new AudioCtx({ sampleRate: 48000 });
+        const src = ctx.createMediaStreamSource(micStream);
+
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -18;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.005;
+        compressor.release.value = 0.15;
+
+        gainNode = ctx.createGain();
+        gainNode.gain.value = parseFloat(gainEl.value);
+
+        dryGain = ctx.createGain();
+        dryGain.gain.value = 1;
+
+        wetGain = ctx.createGain();
+        wetGain.gain.value = parseFloat(revEl.value);
+
+        const convolver = ctx.createConvolver();
+        convolver.buffer = makeImpulse(ctx);
+
+        const dest = ctx.createMediaStreamDestination();
+
+        src.connect(compressor);
+        compressor.connect(gainNode);
+        gainNode.connect(dryGain);
+        gainNode.connect(convolver);
+        convolver.connect(wetGain);
+
+        dryGain.connect(dest);
+        wetGain.connect(dest);
+
+        const preferred = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm"];
+        const mimeType = preferred.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+        chunks = [];
+        mediaRecorder = new MediaRecorder(
+          dest.stream,
+          mimeType ? { mimeType, audioBitsPerSecond: 192000 } : undefined
+        );
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = async () => {
+          const type = mediaRecorder.mimeType || "audio/webm";
+          const blob = new Blob(chunks, { type });
+          player.src = URL.createObjectURL(blob);
+          micStream?.getTracks().forEach((t) => t.stop());
+
+          if (!sb) {
+            statusEl.textContent = "Grabación lista local (configurá Supabase para subir).";
+            return;
+          }
+
+          const ext = type.includes("mp4") ? "m4a" : "webm";
+          const fileName = `kora-${Date.now()}.${ext}`;
+          const { error } = await sb.storage.from("vocals").upload(fileName, blob, { contentType: type });
+          statusEl.textContent = error
+            ? `Grabado local. Error al subir: ${error.message}`
+            : `Subido a Supabase (vocals): ${fileName}`;
+        };
+
+        mediaRecorder.start();
+        if (backingPlayer.src) backingPlayer.play().catch(() => {});
+        statusEl.textContent = "Grabando en 48kHz con compresor y reverb...";
+        document.getElementById("btnStart").disabled = true;
+        document.getElementById("btnStop").disabled = false;
+      } catch (err) {
+        statusEl.textContent = `No se pudo iniciar el micrófono: ${err.message}`;
+      }
+    };
+
+    document.getElementById("btnStop").onclick = () => {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+      backingPlayer.pause();
+      ctx?.close().catch(() => {});
+      document.getElementById("btnStart").disabled = false;
+      document.getElementById("btnStop").disabled = true;
+    };
+
+    gainEl.oninput = () => {
+      document.getElementById("gainVal").textContent = gainEl.value;
+      if (gainNode) gainNode.gain.value = parseFloat(gainEl.value);
+    };
+
+    revEl.oninput = () => {
+      document.getElementById("revVal").textContent = revEl.value;
+      if (wetGain) wetGain.gain.value = parseFloat(revEl.value);
+    };
   </script>
 </body>
 </html>
